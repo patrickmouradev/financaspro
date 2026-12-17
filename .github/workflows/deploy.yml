@@ -1,0 +1,160 @@
+# ============================================================
+# Deploy PRD — FinançasPro (GitHub Actions + runner self-hosted)
+# Gatilho: publicação de uma Release (com tag) no GitHub.
+# Roda no servidor Windows doméstico (Docker Desktop), na mesma
+# rede Docker usada pelo Jenkins e pelo Caddy.
+# O pipeline do Jenkins continua existindo como caminho alternativo
+# (manual). NÃO dispare os dois ao mesmo tempo: usam os mesmos
+# containers e portas.
+# ============================================================
+name: Deploy PRD
+
+on:
+  release:
+    types: [published]
+
+# Nunca rodar dois deploys ao mesmo tempo
+concurrency:
+  group: deploy-prd
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    # Pré-releases não vão para produção
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: [self-hosted, windows, financaspro]
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        shell: bash   # Git Bash (vem com o Git for Windows)
+
+    env:
+      # Evita que o Git Bash converta caminhos como C:/... e /app/...
+      MSYS_NO_PATHCONV: "1"
+      MSYS2_ARG_CONV_EXCL: "*"
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      DOCKER_NETWORK: jenkins_jenkins_net
+      BACK_IMAGE: patrickmoura/financaspro-back
+      BACK_CONTAINER: backendfinancaspro
+      BACK_PORT: "8087"
+      FRONT_IMAGE: patrickmoura/financaspro-front
+      FRONT_CONTAINER: frontendfinancaspro
+      FRONT_PORT: "3004"
+      UPLOAD_VOLUME: "C:/ARQUIVOS_SITES/FINANCASPRO:/app/uploads"
+
+    steps:
+      - name: Checkout da tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Guardar imagens atuais para rollback
+        run: |
+          docker tag "${BACK_IMAGE}:latest"  "${BACK_IMAGE}:previous"  2>/dev/null || true
+          docker tag "${FRONT_IMAGE}:latest" "${FRONT_IMAGE}:previous" 2>/dev/null || true
+
+      - name: Build das imagens
+        run: |
+          docker build -t "${BACK_IMAGE}:latest"  -t "${BACK_IMAGE}:${RELEASE_TAG}"  ./backend
+          docker build -t "${FRONT_IMAGE}:latest" -t "${FRONT_IMAGE}:${RELEASE_TAG}" ./frontend
+
+      - name: Deploy do backend
+        env:
+          DB_HOST: ${{ secrets.FINANCAS_DB_HOST }}
+          DB_PORT: ${{ secrets.FINANCAS_DB_PORT }}
+          DB_NAME: ${{ secrets.FINANCAS_DB_NAME }}
+          DB_USERNAME: ${{ secrets.FINANCAS_DB_USERNAME }}
+          DB_PASSWORD: ${{ secrets.FINANCAS_DB_PASSWORD }}
+          JWT_SECRET: ${{ secrets.FINANCAS_JWT_SECRET }}
+          BRAPI_TOKEN: ${{ secrets.FINANCAS_BRAPI_TOKEN }}
+          CORS_ORIGINS: ${{ secrets.FINANCAS_CORS_ORIGINS }}
+          JWT_EXPIRATION_MS: "86400000"
+        run: |
+          run_backend() {
+            docker rm -f "${BACK_CONTAINER}" 2>/dev/null || true
+            docker run -d \
+              --name "${BACK_CONTAINER}" \
+              --network "${DOCKER_NETWORK}" \
+              --add-host host.docker.internal:host-gateway \
+              --restart=always \
+              -v "${UPLOAD_VOLUME}" \
+              -p "${BACK_PORT}:8087" \
+              -e SPRING_PROFILES_ACTIVE=prd \
+              -e PORT=8087 \
+              -e DB_HOST -e DB_PORT -e DB_NAME -e DB_USERNAME -e DB_PASSWORD \
+              -e JWT_SECRET -e JWT_EXPIRATION_MS -e BRAPI_TOKEN -e CORS_ORIGINS \
+              "$1"
+          }
+
+          healthy() {
+            for i in $(seq 1 24); do
+              if curl -fs "http://localhost:${BACK_PORT}/actuator/health" > /dev/null; then
+                return 0
+              fi
+              echo "Aguardando backend (tentativa $i/24)..."
+              sleep 5
+            done
+            return 1
+          }
+
+          run_backend "${BACK_IMAGE}:${RELEASE_TAG}"
+          if healthy; then
+            echo "Backend ${RELEASE_TAG} online e saudável."
+            exit 0
+          fi
+
+          echo "::error::Backend não respondeu ao health check. Últimos logs:"
+          docker logs --tail 80 "${BACK_CONTAINER}" || true
+          if docker image inspect "${BACK_IMAGE}:previous" > /dev/null 2>&1; then
+            echo "Executando rollback para a imagem anterior..."
+            run_backend "${BACK_IMAGE}:previous" || true
+          fi
+          exit 1
+
+      - name: Deploy do frontend
+        run: |
+          run_frontend() {
+            docker rm -f "${FRONT_CONTAINER}" 2>/dev/null || true
+            docker run -d \
+              --name "${FRONT_CONTAINER}" \
+              --network "${DOCKER_NETWORK}" \
+              --restart=always \
+              -p "${FRONT_PORT}:3000" \
+              -e NODE_ENV=production \
+              -e PORT=3000 \
+              -e HOSTNAME=0.0.0.0 \
+              "$1"
+          }
+
+          healthy() {
+            for i in $(seq 1 12); do
+              if curl -fs "http://localhost:${FRONT_PORT}" > /dev/null; then
+                return 0
+              fi
+              echo "Aguardando frontend (tentativa $i/12)..."
+              sleep 5
+            done
+            return 1
+          }
+
+          run_frontend "${FRONT_IMAGE}:${RELEASE_TAG}"
+          if healthy; then
+            echo "Frontend ${RELEASE_TAG} online."
+            exit 0
+          fi
+
+          echo "::error::Frontend não respondeu ao health check. Últimos logs:"
+          docker logs --tail 80 "${FRONT_CONTAINER}" || true
+          if docker image inspect "${FRONT_IMAGE}:previous" > /dev/null 2>&1; then
+            echo "Executando rollback para a imagem anterior..."
+            run_frontend "${FRONT_IMAGE}:previous" || true
+          fi
+          exit 1
+
+      - name: Limpar imagens órfãs
+        if: always()
+        run: docker image prune -f || true
